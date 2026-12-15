@@ -1,0 +1,737 @@
+<!-- script.html : seluruh logika form (koneksi server, isian dinamis, pengiriman) -->
+  <script>
+    /* Penanda bahwa script.html sudah termuat (dipakai pemuat di index.html) */
+    window.SSC_SIAP = true;
+
+    /* =====================================================================
+     *  PENGATURAN
+     *  API_URL hanya dipakai bila halaman ini dibuka di luar Apps Script
+     *  (misalnya di GitHub Pages / hosting sendiri). Isi dengan URL Web App
+     *  Apps Script yang berakhiran /exec. Lihat PANDUAN.md.
+     * ===================================================================== */
+    const API_URL = '';
+
+    /* Mode berjalan: 'appsscript' bila dibuka dari URL Apps Script, 'web' bila tidak */
+    const MODE = (typeof google !== 'undefined' && google.script && google.script.run) ? 'appsscript' : 'web';
+
+    let ptnDatabase = {};
+    let sedangMengirim = false;
+
+    /* ---------------- Lapisan koneksi ke server (dua mode) ---------------- */
+    function panggilServer(namaFungsi, argumen) {
+      return new Promise(function (resolve, reject) {
+        google.script.run
+          .withSuccessHandler(resolve)
+          .withFailureHandler(function (err) { reject(new Error(bersihkanPesan(err))); })[namaFungsi](argumen);
+      });
+    }
+
+    function fetchJson(url, opsi, batasMs) {
+      const ctrl = ('AbortController' in window) ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, batasMs) : null;
+      opsi = Object.assign({ redirect: 'follow', cache: 'no-store' }, opsi || {});
+      if (ctrl) opsi.signal = ctrl.signal;
+      return fetch(url, opsi)
+        .then(function (res) {
+          if (!res.ok) throw new Error('Server membalas dengan kode ' + res.status + '.');
+          return res.text();
+        })
+        .then(function (teks) {
+          try { return JSON.parse(teks); }
+          catch (e) { throw new Error('Balasan server tidak dikenali. Pastikan Web App sudah di-deploy dengan akses "Anyone" (Siapa saja).'); }
+        })
+        .catch(function (err) {
+          if (err && err.name === 'AbortError') throw new Error('Server terlalu lama merespons. Periksa koneksi lalu coba lagi.');
+          if (err instanceof TypeError) throw new Error('Tidak dapat terhubung ke server. Periksa koneksi internet Anda lalu coba lagi.');
+          throw err;
+        })
+        .finally(function () { if (timer) clearTimeout(timer); });
+    }
+
+    function cekApiUrl() {
+      if (!API_URL) throw new Error('Alamat server (API_URL) belum diatur di index.html. Hubungi admin SSC.');
+    }
+
+    function ambilDatabasePTN() {
+      if (MODE === 'appsscript') return panggilServer('getDatabasePTN');
+      return Promise.resolve().then(function () {
+        cekApiUrl();
+        return fetchJson(API_URL + '?action=ptn', { method: 'GET' }, 30000);
+      }).then(function (res) {
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Gagal memuat daftar PTN.');
+        return res.data;
+      });
+    }
+
+    function ambilDatabaseSMA() {
+      if (MODE === 'appsscript') return panggilServer('getDatabaseSMA');
+      return Promise.resolve().then(function () {
+        cekApiUrl();
+        return fetchJson(API_URL + '?action=sma', { method: 'GET' }, 30000);
+      }).then(function (res) {
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Gagal memuat daftar SMA unggulan.');
+        return res.data;
+      });
+    }
+
+    function kirimPendaftaran(form) {
+      if (MODE === 'appsscript') return panggilServer('processForm', form);
+      return Promise.resolve().then(function () {
+        cekApiUrl();
+        return fetchJson(API_URL, {
+          method: 'POST',
+          // text/plain agar tidak memicu preflight CORS yang tidak didukung Apps Script
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(formKeObjek(form))
+        }, 120000);
+      }).then(function (res) {
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Pendaftaran gagal diproses.');
+        return res;
+      });
+    }
+
+    /* Mengubah isi form menjadi objek, sama seperti yang dilakukan google.script.run */
+    function formKeObjek(form) {
+      const obj = {};
+      new FormData(form).forEach(function (nilai, kunci) {
+        if (Object.prototype.hasOwnProperty.call(obj, kunci)) {
+          if (!Array.isArray(obj[kunci])) obj[kunci] = [obj[kunci]];
+          obj[kunci].push(nilai);
+        } else {
+          obj[kunci] = nilai;
+        }
+      });
+      return obj;
+    }
+
+    function bersihkanPesan(err) {
+      return String(err && err.message ? err.message : err).replace(/^(Error|Exception):\s*/i, '');
+    }
+
+    /* ---------------- Ikon & manifest (hanya mode web) ---------------- */
+    if (MODE === 'web') {
+      [
+        { rel: 'icon', type: 'image/png', href: 'icons/favicon.png' },
+        { rel: 'apple-touch-icon', href: 'icons/apple-touch-icon.png' },
+        { rel: 'manifest', href: 'manifest.webmanifest' }
+      ].forEach(function (a) {
+        const l = document.createElement('link');
+        Object.keys(a).forEach(function (k) { l.setAttribute(k, a[k]); });
+        document.head.appendChild(l);
+      });
+    }
+
+    /* ---------------- PILIHAN FORM ----------------
+     * Semua pilihan (sekolah, program, peminatan, mapel TKA, PTK, prodi kedinasan,
+     * hari & waktu belajar) diambil dari sheet "Pengaturan_Opsi" lewat server.
+     */
+    let opsiForm = [];
+
+    function opsi(kategori, kelas, induk) {
+      return opsiForm.filter(function (o) {
+        return o.k === kategori && o.kelas.indexOf(String(kelas)) !== -1 && (induk === undefined || o.ket === induk);
+      });
+    }
+
+    function ambilOpsi() {
+      if (MODE === 'appsscript') return panggilServer('getOpsiForm');
+      return Promise.resolve().then(function () {
+        cekApiUrl();
+        return fetchJson(API_URL + '?action=opsi', { method: 'GET' }, 30000);
+      }).then(function (res) {
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Gagal memuat pilihan formulir.');
+        return res.data;
+      });
+    }
+
+    function muatOpsi() {
+      const info = document.getElementById('infoOpsi');
+      const kelas = document.getElementById('kelasSelect');
+      info.style.display = 'none';
+      kelas.disabled = true;
+      kelas.options[0].text = 'Memuat pilihan...';
+      ambilOpsi().then(function (data) {
+        opsiForm = (data && data.opsi) || [];
+        kelas.options[0].text = 'Pilih...';
+        kelas.disabled = false;
+        if (kelas.value) toggleFieldsByClass();
+      }).catch(function (err) {
+        kelas.options[0].text = 'Gagal memuat';
+        info.innerHTML = '<i class="bi bi-exclamation-triangle-fill"></i><span>Pilihan formulir belum dapat dimuat (' + escapeHtml(bersihkanPesan(err)) +
+          '). Periksa koneksi internet, lalu <a href="#" onclick="muatOpsi();return false;">muat ulang</a>.</span>';
+        info.style.display = 'flex';
+      });
+    }
+
+    // Mengisi <select> dengan pilihan; satu-satunya pilihan langsung terpilih
+    function isiSelect(sel, daftar, teksKosong, labelDari, otomatis) {
+      const pilihSendiri = otomatis !== false && daftar.length === 1;
+      sel.innerHTML = '';
+      if (!pilihSendiri) {
+        const ph = new Option(teksKosong, '');
+        ph.disabled = true; ph.selected = true;
+        sel.add(ph);
+      }
+      daftar.forEach(function (o) {
+        const op = new Option(labelDari ? labelDari(o) : o.p, o.p);
+        if (o.ket) op.dataset.ket = o.ket;
+        sel.add(op);
+      });
+      if (pilihSendiri) sel.selectedIndex = 0;
+    }
+
+    /* ---------------- Inisialisasi ---------------- */
+    function init() {
+      // Tanggal lahir tidak boleh di masa depan
+      const kini = new Date();
+      document.getElementById('tgl_lahir').max = new Date(kini.getTime() - kini.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+
+      ['telp_siswa', 'telp_ortu'].forEach(function (id) {
+        document.getElementById(id).addEventListener('input', function () { cekNomorWa(this); });
+      });
+
+      document.querySelectorAll('.cari').forEach(pasangKolomCari);
+      [1, 2].forEach(function (n) {
+        document.getElementById('univ_' + n).addEventListener('input', function () { cocokkanProdi(n); });
+      });
+
+      // Tutup pop-up
+      document.getElementById('popupStatus').addEventListener('click', function (e) {
+        if (e.target.closest('[data-tutup]')) tutupPopup();
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && !sedangMengirim) tutupPopup();
+      });
+
+      muatOpsi();
+      muatPTN();
+      muatSMA();
+    }
+
+    /* ---------------- Data untuk kolom pencarian ---------------- */
+    let smaDatabase = [];
+    const statusMuat = { ptn: 'memuat', sma: 'memuat' };
+
+    function muatPTN() {
+      const info = document.getElementById('infoPtn');
+      info.style.display = 'none';
+      statusMuat.ptn = 'memuat';
+      ambilDatabasePTN().then(function (data) {
+        ptnDatabase = data || {};
+        statusMuat.ptn = 'siap';
+        [1, 2].forEach(cocokkanProdi);
+      }).catch(function (err) {
+        statusMuat.ptn = 'gagal';
+        info.innerHTML = '<i class="bi bi-exclamation-triangle-fill"></i><span>Daftar PTN belum dapat dimuat (' + escapeHtml(bersihkanPesan(err)) +
+          '). Anda tetap bisa mengetik nama PTN dan prodi secara manual. <a href="#" onclick="muatPTN();return false;">Muat ulang</a></span>';
+        info.style.display = 'flex';
+      });
+    }
+
+    function muatSMA() {
+      const info = document.getElementById('infoSma');
+      info.style.display = 'none';
+      statusMuat.sma = 'memuat';
+      ambilDatabaseSMA().then(function (data) {
+        smaDatabase = (data || []).filter(function (s) { return s && String(s.nama).trim(); });
+        statusMuat.sma = 'siap';
+      }).catch(function (err) {
+        statusMuat.sma = 'gagal';
+        info.innerHTML = '<i class="bi bi-exclamation-triangle-fill"></i><span>Daftar SMA unggulan belum dapat dimuat (' + escapeHtml(bersihkanPesan(err)) +
+          '). Anda tetap bisa mengetik nama SMA secara manual. <a href="#" onclick="muatSMA();return false;">Muat ulang</a></span>';
+        info.style.display = 'flex';
+      });
+    }
+
+    function prodiDariPtn(univ) {
+      return Object.prototype.hasOwnProperty.call(ptnDatabase, univ) ? ptnDatabase[univ] : [];
+    }
+
+    // Kosongkan prodi lama bila tidak ada di PTN yang baru dipilih
+    function cocokkanProdi(num) {
+      const daftar = prodiDariPtn(document.getElementById('univ_' + num).value);
+      const prodi = document.getElementById('prodi_' + num);
+      if (daftar.length && prodi.value && daftar.indexOf(prodi.value) === -1) {
+        prodi.value = '';
+        prodi.dispatchEvent(new Event('input'));
+      }
+    }
+
+    /* Setiap sumber mengembalikan { item: [{nilai, ket}], kosong: 'pesan bila daftar kosong' } */
+    const sumberCari = {
+      ptn: function () {
+        if (statusMuat.ptn === 'memuat') return { memuat: true };
+        return {
+          ikon: 'bi-bank', label: 'Perguruan tinggi',
+          item: Object.keys(ptnDatabase).filter(function (u) { return String(u).trim(); }).sort().map(function (u) {
+            return { nilai: u, ket: ptnDatabase[u].length ? ptnDatabase[u].length + ' program studi' : '' };
+          })
+        };
+      },
+      prodi1: function () { return sumberProdi(1); },
+      prodi2: function () { return sumberProdi(2); },
+      sma: function () {
+        if (statusMuat.sma === 'memuat') return { memuat: true };
+        return {
+          ikon: 'bi-building', label: 'SMA unggulan',
+          item: smaDatabase.map(function (s) { return { nilai: s.nama, ket: s.keterangan || '' }; })
+        };
+      }
+    };
+
+    function sumberProdi(n) {
+      if (statusMuat.ptn === 'memuat') return { memuat: true };
+      const univ = document.getElementById('univ_' + n).value.trim();
+      const daftar = prodiDariPtn(univ);
+      return {
+        ikon: 'bi-journal-bookmark', label: univ && daftar.length ? 'Prodi di ' + univ : 'Program studi',
+        item: daftar.map(function (p) { return { nilai: p, ket: '' }; }),
+        kosong: !univ ? 'Pilih perguruan tinggi terlebih dahulu untuk melihat daftar program studinya.'
+          : (!daftar.length ? 'Daftar prodi untuk PTN ini belum tersedia.' : '')
+      };
+    }
+
+    /* ---------------- Pencocokan teks ---------------- */
+    function normal(t) {
+      return String(t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+    }
+    function singkatan(t) {
+      return normal(t).split(' ').filter(function (k) { return k && ['dan', 'of', 'the', 'di'].indexOf(k) === -1; })
+        .map(function (k) { return k[0]; }).join('');
+    }
+    // Skor: 0 = sama persis, 1 = singkatan, 2 = diawali kata kunci, 3 = semua kata ada. -1 = tidak cocok.
+    function skorCocok(nilai, kueri) {
+      const n = normal(nilai), q = normal(kueri);
+      if (!q) return 3;
+      if (n === q) return 0;
+      if (q.indexOf(' ') === -1 && q.length >= 2 && singkatan(nilai).indexOf(q) === 0) return 1;
+      if (n.indexOf(q) === 0) return 2;
+      const kata = q.split(' ');
+      return kata.every(function (k) { return n.indexOf(k) !== -1; }) ? 3 : -1;
+    }
+    function sorotTeks(nilai, kueri) {
+      const kata = normal(kueri).split(' ').filter(Boolean);
+      if (!kata.length) return escapeHtml(nilai);
+      const re = new RegExp('(' + kata.map(function (k) { return k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('|') + ')', 'gi');
+      return String(nilai).split(re).map(function (b, i) { return i % 2 ? '<mark>' + escapeHtml(b) + '</mark>' : escapeHtml(b); }).join('');
+    }
+
+    /* ---------------- Komponen kolom pencarian ---------------- */
+    const BATAS_TAMPIL = 60;
+
+    function pasangKolomCari(wadah) {
+      const input = wadah.querySelector('.cari-input');
+      const tHapus = wadah.querySelector('.cari-hapus');
+      const panel = document.createElement('div');
+      const idPanel = input.id + '-daftar';
+      panel.className = 'cari-panel';
+      panel.id = idPanel;
+      panel.hidden = true;
+      wadah.appendChild(panel);
+
+      input.setAttribute('role', 'combobox');
+      input.setAttribute('aria-autocomplete', 'list');
+      input.setAttribute('aria-expanded', 'false');
+      input.setAttribute('aria-controls', idPanel);
+
+      let hasil = [], aktif = -1, sedangMemilih = false;
+
+      function perbaruiTombolHapus() { tHapus.hidden = !input.value; }
+
+      function render() {
+        const src = sumberCari[wadah.dataset.sumber]();
+        const kueri = input.value;
+        if (src.memuat) {
+          panel.innerHTML = '<div class="cari-kosong"><span class="spinner-border spinner-border-sm text-secondary me-2"></span>Memuat daftar...</div>';
+          hasil = []; aktif = -1;
+          return;
+        }
+        hasil = src.item.map(function (it, i) { return { it: it, s: skorCocok(it.nilai, kueri), i: i }; })
+          .filter(function (x) { return x.s >= 0; })
+          .sort(function (a, b) { return a.s - b.s || a.i - b.i; })
+          .map(function (x) { return x.it; });
+        const tampil = hasil.slice(0, BATAS_TAMPIL);
+        if (aktif >= tampil.length) aktif = tampil.length - 1;
+
+        let html = '';
+        if (!src.item.length) {
+          html = '<div class="cari-kosong"><i class="bi bi-info-circle"></i>' + escapeHtml(src.kosong || 'Daftar belum tersedia.') +
+            (kueri.trim() ? '<br>Teks <b>"' + escapeHtml(kueri.trim()) + '"</b> tetap akan dipakai.' : '') + '</div>';
+        } else if (!tampil.length) {
+          html = '<div class="cari-kosong"><i class="bi bi-search"></i>Tidak ditemukan di daftar.<br>' +
+            'Teks <b>"' + escapeHtml(kueri.trim()) + '"</b> tetap akan dipakai.</div>';
+        } else {
+          html = '<div class="cari-kepala"><span>' + escapeHtml(src.label) + '</span><span>' +
+            (kueri.trim() ? hasil.length + ' hasil' : hasil.length + ' pilihan') + '</span></div>' +
+            '<ul class="cari-daftar" role="listbox" aria-label="' + escapeHtml(src.label) + '">' +
+            tampil.map(function (it, i) {
+              return '<li class="cari-item' + (i === aktif ? ' aktif' : '') + (it.nilai === input.value ? ' terpilih' : '') +
+                '" role="option" id="' + idPanel + '-' + i + '" data-i="' + i + '" aria-selected="' + (i === aktif) + '">' +
+                '<span class="cari-item-ikon"><i class="bi ' + src.ikon + '"></i></span>' +
+                '<span class="cari-teks"><span class="cari-utama">' + sorotTeks(it.nilai, kueri) + '</span>' +
+                (it.ket ? '<span class="cari-ket">' + escapeHtml(it.ket) + '</span>' : '') + '</span>' +
+                '<i class="bi bi-check-lg cari-centang"></i></li>';
+            }).join('') + '</ul>' +
+            (hasil.length > BATAS_TAMPIL ? '<div class="cari-kaki">Menampilkan ' + BATAS_TAMPIL + ' dari ' + hasil.length + '. Ketik lebih spesifik untuk mempersempit.</div>'
+              : '<div class="cari-kaki"><kbd>↑</kbd> <kbd>↓</kbd> pilih &nbsp; <kbd>Enter</kbd> gunakan &nbsp; <kbd>Esc</kbd> tutup</div>');
+        }
+        panel.innerHTML = html;
+        input.setAttribute('aria-activedescendant', aktif >= 0 ? idPanel + '-' + aktif : '');
+        const elAktif = panel.querySelector('.cari-item.aktif');
+        if (elAktif) elAktif.scrollIntoView({ block: 'nearest' });
+      }
+
+      function buka() {
+        if (!panel.hidden) return render();
+        // tutup kolom pencarian lain yang masih terbuka
+        document.querySelectorAll('.cari.terbuka').forEach(function (w) { if (w !== wadah && w._tutup) w._tutup(); });
+        aktif = -1;
+        panel.hidden = false;
+        wadah.classList.add('terbuka');
+        input.setAttribute('aria-expanded', 'true');
+        render();
+        // Di HP, pastikan daftar terlihat di layar
+        if (window.innerWidth < 768) setTimeout(function () { input.scrollIntoView({ block: 'start', behavior: 'smooth' }); }, 50);
+      }
+      function tutup() {
+        panel.hidden = true;
+        wadah.classList.remove('terbuka');
+        input.setAttribute('aria-expanded', 'false');
+        input.removeAttribute('aria-activedescendant');
+        aktif = -1;
+      }
+      wadah._tutup = tutup;
+      wadah._render = function () { if (!panel.hidden) render(); };
+
+      function pilih(i) {
+        const it = hasil[i];
+        if (!it) return;
+        input.value = it.nilai;
+        perbaruiTombolHapus();
+        tutup();
+        sedangMemilih = true; // beri tahu pendengar lain (mis. cocokkanProdi) tanpa membuka daftar lagi
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        sedangMemilih = false;
+      }
+
+      input.addEventListener('focus', buka);
+      input.addEventListener('click', buka);
+      input.addEventListener('input', function () {
+        perbaruiTombolHapus();
+        if (!sedangMemilih && document.activeElement === input) { aktif = input.value.trim() ? 0 : -1; buka(); }
+      });
+      input.addEventListener('keydown', function (e) {
+        const jumlah = Math.min(hasil.length, BATAS_TAMPIL);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (panel.hidden) buka();
+          aktif = jumlah ? (aktif + 1) % jumlah : -1; render();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          aktif = jumlah ? (aktif <= 0 ? jumlah - 1 : aktif - 1) : -1; render();
+        } else if (e.key === 'Enter') {
+          if (!panel.hidden) {
+            e.preventDefault(); // jangan kirim form saat memilih dari daftar
+            if (aktif >= 0 && hasil[aktif]) pilih(aktif); else tutup();
+          }
+        } else if (e.key === 'Escape') {
+          if (!panel.hidden) { e.preventDefault(); e.stopPropagation(); tutup(); }
+        } else if (e.key === 'Tab') {
+          tutup();
+        }
+      });
+      // mousedown (bukan click) agar kolom tidak kehilangan fokus sebelum pilihan tercatat
+      panel.addEventListener('mousedown', function (e) {
+        e.preventDefault();
+        const li = e.target.closest('.cari-item');
+        if (li) pilih(Number(li.dataset.i));
+      });
+      tHapus.addEventListener('mousedown', function (e) { e.preventDefault(); });
+      tHapus.addEventListener('click', function () {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+        buka();
+      });
+      input.addEventListener('blur', function () { setTimeout(function () { if (document.activeElement !== input) tutup(); }, 120); });
+      document.addEventListener('pointerdown', function (e) { if (!wadah.contains(e.target)) tutup(); });
+
+      perbaruiTombolHapus();
+    }
+
+    function cekNomorWa(el) {
+      const digit = el.value.replace(/\D/g, '').length;
+      el.setCustomValidity(el.value && (digit < 9 || digit > 15) ? 'Nomor WhatsApp harus berisi 9 sampai 15 angka.' : '');
+    }
+
+    /* ---------------- Logika form dinamis ---------------- */
+    function updateSekolah(kelas) {
+      const asalSelect = document.getElementById('asalSelect');
+      isiSelect(asalSelect, opsi('SEKOLAH', kelas), 'Pilih sekolah...', null, false);
+      asalSelect.add(new Option('Lainnya...', 'Lainnya'));
+      checkLainnya();
+    }
+
+    function checkLainnya() {
+      const container = document.getElementById('inputLainnyaContainer');
+      const input = document.getElementById('asalLainnya');
+      if (document.getElementById('asalSelect').value === 'Lainnya') {
+        container.style.display = 'block';
+        input.required = true;
+      } else {
+        container.style.display = 'none';
+        input.required = false;
+        input.value = '';
+      }
+    }
+
+    function jenisProgramTerpilih() {
+      const sel = document.getElementById('programBimbelSelect');
+      const op = sel.options[sel.selectedIndex];
+      return (op && op.value && op.dataset.ket) || '';
+    }
+
+    function toggleKedinasanFields() {
+      const isKedinasan = jenisProgramTerpilih() === 'KEDINASAN';
+      const ptk = document.getElementById('targetPtkSelect');
+      const kelas = document.getElementById('kelasSelect').value;
+      document.getElementById('wrapperKedinasan').style.display = isKedinasan ? 'block' : 'none';
+      document.getElementById('targetPtnTitle').textContent = isKedinasan ? 'Target Kedinasan & PTN' : 'Target PTN';
+      ptk.required = isKedinasan;
+      if (isKedinasan) {
+        if (!ptk.value) isiSelect(ptk, opsi('PTK', kelas), 'Pilih PTK...', function (o) { return o.ket || o.p; });
+        if (ptk.value) updateProdiKedinasan();
+      } else {
+        // Bersihkan pilihan PTK agar isian wajib yang tersembunyi tidak menghalangi pengiriman
+        ptk.innerHTML = '<option value="" disabled selected>Pilih PTK...</option>';
+        document.getElementById('prodiKedinasanContainer').innerHTML = '';
+      }
+    }
+
+    function updateProdiKedinasan() {
+      const ptk = document.getElementById('targetPtkSelect').value;
+      const kelas = document.getElementById('kelasSelect').value;
+      const container = document.getElementById('prodiKedinasanContainer');
+      container.innerHTML = '';
+      const daftar = opsi('PRODI_KEDINASAN', kelas, ptk);
+      if (!ptk || !daftar.length) return;
+      const label = document.createElement('label');
+      label.className = 'form-label';
+      label.htmlFor = 'prodiKedinasanSelect';
+      label.textContent = 'Prodi ' + ptk;
+      const sel = document.createElement('select');
+      sel.name = 'prodi_kedinasan';
+      sel.id = 'prodiKedinasanSelect';
+      sel.className = 'form-select';
+      sel.required = true;
+      isiSelect(sel, daftar, 'Pilih jurusan...');
+      container.appendChild(label);
+      container.appendChild(sel);
+    }
+
+    function updateJadwal(kelas) {
+      [['hariSelect', 'HARI', 'Pilih hari...'], ['waktuSelect', 'WAKTU', 'Pilih waktu...']].forEach(function (x) {
+        const sel = document.getElementById(x[0]);
+        const daftar = opsi(x[1], kelas);
+        isiSelect(sel, daftar, x[2]);
+        sel.required = daftar.length > 0;
+        sel.closest('.col-12').style.display = daftar.length ? '' : 'none';
+      });
+      const adaJadwal = opsi('HARI', kelas).length || opsi('WAKTU', kelas).length;
+      document.getElementById('commonWaktu').style.display = adaJadwal ? 'block' : 'none';
+    }
+
+    function updateMapel(kelas) {
+      // Peminatan (centang)
+      const grid = document.getElementById('peminatanGrid');
+      const peminatan = opsi('PEMINATAN', kelas);
+      grid.innerHTML = '';
+      peminatan.forEach(function (o) {
+        const lab = document.createElement('label');
+        lab.className = 'check-item';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.name = 'peminatan'; cb.value = o.p;
+        lab.appendChild(cb);
+        lab.appendChild(document.createTextNode(' ' + o.p));
+        grid.appendChild(lab);
+      });
+      document.getElementById('wrapperKelas11').style.display = peminatan.length ? 'block' : 'none';
+
+      // TKA pilihan 1 & 2
+      const tka = opsi('MAPEL_TKA', kelas);
+      document.querySelectorAll('.mapel-tka').forEach(function (sel) {
+        isiSelect(sel, tka, 'Pilih Mata Pelajaran TKA', null, false);
+      });
+      document.getElementById('wrapperKelas12').style.display = tka.length ? 'block' : 'none';
+    }
+
+    // Kosongkan isian di dalam sebuah bagian yang disembunyikan
+    function kosongkanBagian(id) {
+      document.querySelectorAll('#' + id + ' input, #' + id + ' select').forEach(function (el) {
+        if (el.type === 'checkbox') el.checked = false;
+        else if (el.tagName === 'SELECT') el.selectedIndex = el.options.length && el.options[0].value === '' ? 0 : -1;
+        else el.value = '';
+      });
+      document.querySelectorAll('#' + id + ' .cari-hapus').forEach(function (b) { b.hidden = true; });
+    }
+
+    function toggleFieldsByClass() {
+      const kelas = document.getElementById('kelasSelect').value;
+      const prog = document.getElementById('programBimbelSelect');
+      const isSMP = ['7', '8', '9'].includes(kelas);
+
+      ['sectionSMA', 'sectionSMP', 'sectionProgram', 'commonWaktu'].forEach(function (id) {
+        document.getElementById(id).style.display = 'none';
+      });
+      if (!kelas) return;
+
+      updateSekolah(kelas);
+      updateJadwal(kelas);
+
+      // Program bimbingan
+      const program = opsi('PROGRAM', kelas);
+      isiSelect(prog, program, 'Pilih program...');
+      prog.required = program.length > 0;
+      document.getElementById('sectionProgram').style.display = program.length ? 'block' : 'none';
+
+      if (isSMP) {
+        kosongkanBagian('sectionSMA');
+        document.getElementById('sectionSMP').style.display = 'block';
+      } else {
+        kosongkanBagian('sectionSMP');
+        document.getElementById('sectionSMA').style.display = 'block';
+        document.getElementById('wrapperKelas10').style.display = (kelas === '10' ? 'block' : 'none');
+        updateMapel(kelas);
+      }
+      toggleKedinasanFields();
+    }
+
+    function resetForm() {
+      const form = document.getElementById('regForm');
+      form.reset();
+      form.classList.remove('was-validated');
+      document.getElementById('pesanValidasi').style.display = 'none';
+      ['sectionSMA', 'sectionSMP', 'sectionProgram', 'commonWaktu', 'inputLainnyaContainer', 'wrapperKedinasan'].forEach(function (id) {
+        document.getElementById(id).style.display = 'none';
+      });
+      document.getElementById('peminatanGrid').innerHTML = '';
+      document.getElementById('prodiKedinasanContainer').innerHTML = '';
+      document.getElementById('asalSelect').innerHTML = '<option value="" disabled selected>Pilih kelas terlebih dahulu...</option>';
+      document.getElementById('asalLainnya').required = false;
+      document.getElementById('programBimbelSelect').innerHTML = '';
+      document.getElementById('programBimbelSelect').required = false;
+      document.getElementById('targetPtkSelect').required = false;
+      document.querySelectorAll('.cari').forEach(function (w) { if (w._tutup) w._tutup(); });
+      document.querySelectorAll('.cari-hapus').forEach(function (b) { b.hidden = true; });
+      ['telp_siswa', 'telp_ortu'].forEach(function (id) { document.getElementById(id).setCustomValidity(''); });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function escapeHtml(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
+
+    function amanUrl(u) {
+      return /^https:\/\//i.test(String(u || '')) ? u : '';
+    }
+
+    /* ---------------- Pop-up (tanpa JavaScript Bootstrap) ---------------- */
+    function tampilPopup(html) {
+      const el = document.getElementById('popupStatus');
+      document.getElementById('popupBody').innerHTML = html;
+      el.style.display = 'block';
+      el.setAttribute('aria-hidden', 'false');
+      document.body.classList.add('modal-open');
+      let bd = document.getElementById('popupBackdrop');
+      if (!bd) {
+        bd = document.createElement('div');
+        bd.id = 'popupBackdrop';
+        bd.className = 'modal-backdrop fade';
+        document.body.appendChild(bd);
+      }
+      requestAnimationFrame(function () { el.classList.add('show'); bd.classList.add('show'); });
+      const fokus = el.querySelector('[data-fokus]');
+      if (fokus) setTimeout(function () { fokus.focus(); }, 50);
+    }
+
+    function tutupPopup() {
+      const el = document.getElementById('popupStatus');
+      el.classList.remove('show');
+      el.style.display = 'none';
+      el.setAttribute('aria-hidden', 'true');
+      document.body.classList.remove('modal-open');
+      const bd = document.getElementById('popupBackdrop');
+      if (bd) bd.remove();
+    }
+
+    /* ---------------- Kirim ---------------- */
+    function handleFormSubmit(e) {
+      e.preventDefault();
+      if (sedangMengirim) return;
+      const form = e.target;
+      const pesan = document.getElementById('pesanValidasi');
+
+      ['telp_siswa', 'telp_ortu'].forEach(function (id) { cekNomorWa(document.getElementById(id)); });
+
+      if (!form.checkValidity()) {
+        form.classList.add('was-validated');
+        pesan.style.display = 'flex';
+        const pertama = form.querySelector(':invalid:not(fieldset)');
+        if (pertama) {
+          pertama.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          pertama.focus({ preventScroll: true });
+        }
+        return;
+      }
+      pesan.style.display = 'none';
+
+      const btn = document.getElementById('submitBtn');
+      sedangMengirim = true;
+      btn.disabled = true;
+
+      tampilPopup(
+        '<div class="spinner-border popup-spinner" role="status"></div>' +
+        '<div class="popup-judul">Memproses Pendaftaran</div>' +
+        '<div class="popup-pesan mb-0">Data sedang disimpan dan formulir PDF sedang disiapkan. Mohon tunggu dan jangan tutup halaman ini.</div>'
+      );
+
+      kirimPendaftaran(form)
+        .then(function (res) {
+          const url = amanUrl(res.download_url);
+          const unduh = url
+            ? '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener" class="btn btn-primary-custom" data-fokus><i class="bi bi-download me-2"></i>Unduh Formulir PDF</a>'
+            : '';
+          const catatan = res.peringatan
+            ? '<div class="popup-catatan"><i class="bi bi-exclamation-triangle-fill me-1"></i> ' + escapeHtml(res.peringatan) + '</div>'
+            : '<div class="popup-catatan"><i class="bi bi-info-circle-fill me-1"></i> Simpan nomor ini dan unduh formulir PDF sebagai bukti pendaftaran.</div>';
+          tampilPopup(
+            '<i class="bi bi-check-circle-fill popup-ikon text-teal"></i>' +
+            '<div class="popup-judul">Pendaftaran Berhasil!</div>' +
+            '<div class="popup-pesan mb-2">Nomor pendaftaran Anda:</div>' +
+            '<div class="popup-noreg" id="noRegHasil">' + escapeHtml(res.no_reg) + '</div>' +
+            catatan +
+            '<div class="popup-aksi popup-aksi-tegak">' + unduh +
+            '<button type="button" class="btn btn-secondary-custom" data-tutup' + (url ? '' : ' data-fokus') + '>Tutup</button></div>'
+          );
+          resetForm();
+        })
+        .catch(function (err) {
+          tampilPopup(
+            '<i class="bi bi-x-circle-fill popup-ikon text-danger"></i>' +
+            '<div class="popup-judul">Pendaftaran Gagal</div>' +
+            '<div class="popup-pesan" id="pesanGagal">' + escapeHtml(bersihkanPesan(err)) + '</div>' +
+            '<div class="popup-aksi"><button type="button" class="btn btn-primary-custom" data-tutup data-fokus>Kembali ke Formulir</button></div>'
+          );
+        })
+        .finally(function () {
+          sedangMengirim = false;
+          btn.disabled = false;
+        });
+    }
+
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  </script>
