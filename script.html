@@ -268,6 +268,15 @@
           })
         };
       },
+      sekolah: function () {
+        const kelas = document.getElementById('kelasSelect').value;
+        const smp = ['7', '8', '9'].indexOf(kelas) !== -1;
+        return {
+          ikon: 'bi-buildings', label: kelas ? 'Sekolah ' + (smp ? 'SMP / MTs' : 'SMA / SMK / MA') : 'Sekolah',
+          item: kelas ? opsi('SEKOLAH', kelas).map(function (o) { return { nilai: o.p, ket: o.ket || '' }; }) : [],
+          kosong: kelas ? 'Daftar sekolah untuk kelas ini belum tersedia.' : 'Pilih kelas terlebih dahulu untuk melihat daftar sekolah.'
+        };
+      },
       prodi1: function () { return sumberProdi(1); },
       prodi2: function () { return sumberProdi(2); },
       sma: function () {
@@ -466,23 +475,14 @@
     }
 
     /* ---------------- Logika form dinamis ---------------- */
+    // Kolom sekolah: daftar mengikuti kelas; kosongkan bila sekolah lama milik jenjang lain
     function updateSekolah(kelas) {
-      const asalSelect = document.getElementById('asalSelect');
-      isiSelect(asalSelect, opsi('SEKOLAH', kelas), 'Pilih sekolah...', null, false);
-      asalSelect.add(new Option('Lainnya...', 'Lainnya'));
-      checkLainnya();
-    }
-
-    function checkLainnya() {
-      const container = document.getElementById('inputLainnyaContainer');
-      const input = document.getElementById('asalLainnya');
-      if (document.getElementById('asalSelect').value === 'Lainnya') {
-        container.style.display = 'block';
-        input.required = true;
-      } else {
-        container.style.display = 'none';
-        input.required = false;
+      const input = document.getElementById('asal');
+      const daftar = opsi('SEKOLAH', kelas).map(function (o) { return o.p; });
+      const semua = opsiForm.filter(function (o) { return o.k === 'SEKOLAH'; }).map(function (o) { return o.p; });
+      if (input.value && semua.indexOf(input.value) !== -1 && daftar.indexOf(input.value) === -1) {
         input.value = '';
+        input.dispatchEvent(new Event('input'));
       }
     }
 
@@ -612,13 +612,11 @@
       form.reset();
       form.classList.remove('was-validated');
       document.getElementById('pesanValidasi').style.display = 'none';
-      ['sectionSMA', 'sectionSMP', 'sectionProgram', 'commonWaktu', 'inputLainnyaContainer', 'wrapperKedinasan'].forEach(function (id) {
+      ['sectionSMA', 'sectionSMP', 'sectionProgram', 'commonWaktu', 'wrapperKedinasan'].forEach(function (id) {
         document.getElementById(id).style.display = 'none';
       });
       document.getElementById('peminatanGrid').innerHTML = '';
       document.getElementById('prodiKedinasanContainer').innerHTML = '';
-      document.getElementById('asalSelect').innerHTML = '<option value="" disabled selected>Pilih kelas terlebih dahulu...</option>';
-      document.getElementById('asalLainnya').required = false;
       document.getElementById('programBimbelSelect').innerHTML = '';
       document.getElementById('programBimbelSelect').required = false;
       document.getElementById('targetPtkSelect').required = false;

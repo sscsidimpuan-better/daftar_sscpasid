@@ -63,13 +63,13 @@
           </div>
 
           <div class="col-12 col-md-8">
-            <label class="form-label" for="asalSelect">Sekolah Asal</label>
-            <select name="asal" id="asalSelect" class="form-select" required onchange="checkLainnya()">
-              <option value="" disabled selected>Pilih kelas terlebih dahulu...</option>
-            </select>
-            <div id="inputLainnyaContainer" style="display:none;" class="mt-2">
-              <input type="text" name="asal_lainnya" id="asalLainnya" class="form-control" placeholder="Tuliskan nama sekolah Anda...">
+            <label class="form-label" for="asal">Sekolah Asal</label>
+            <div class="cari" data-sumber="sekolah">
+              <i class="bi bi-buildings cari-ikon" aria-hidden="true"></i>
+              <input type="text" name="asal" id="asal" class="form-control cari-input" placeholder="Cari nama sekolah" autocomplete="off" spellcheck="false" required>
+              <button type="button" class="cari-hapus" tabindex="-1" aria-label="Kosongkan" hidden><i class="bi bi-x-circle-fill"></i></button>
             </div>
+            <div class="form-bantuan">Tidak ada di daftar? Ketik nama lengkap sekolah Anda.</div>
           </div>
 
           <div class="col-12 col-md-6">
